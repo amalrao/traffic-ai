@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pt
+models/*
+!models/.gitkeep
+videos/*
+!videos/.gitkeep
+runs/
+.env
+node_modules/
+kernel.errors.txt

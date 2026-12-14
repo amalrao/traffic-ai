@@ -1,0 +1,10 @@
+# Install CPU-only PyTorch FIRST (much smaller, no GPU needed):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Then:
+#   pip install -r requirements.txt
+
+ultralytics>=8.4.0
+openvino>=2024.0.0
+opencv-python>=4.8.0
+lap>=0.5.12
+numpy
