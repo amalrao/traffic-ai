@@ -1,0 +1,11 @@
+# ByteTrack tuned for dense Indian traffic (lots of small two-wheelers).
+# Default bytetrack.yaml never starts a track below 0.25 confidence, so weak
+# bike detections were thrown away. Low thresholds here let them through;
+# count_vehicles.py then filters per class (--conf for cars etc, --bike-conf for bikes).
+tracker_type: bytetrack
+track_high_thresh: 0.1
+track_low_thresh: 0.05
+new_track_thresh: 0.1
+track_buffer: 45 # keep lost tracks longer (occlusion behind buses, skipped frames)
+match_thresh: 0.8
+fuse_score: True

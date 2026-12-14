@@ -1,9 +1,10 @@
 """
-Export YOLO26n to OpenVINO at a chosen image size.
+Export a YOLO model to OpenVINO (fast on Intel CPUs).
 
 Usage (from project root):
-    python ai/export_model.py --imgsz 640
-Output: models/yolo26n_640_openvino_model/
+    python ai/export_model.py --imgsz 640                          # detection  -> models/yolo26n_640_openvino_model
+    python ai/export_model.py --weights yolo26n-seg.pt --imgsz 640 # segmentation -> models/yolo26n-seg_640_openvino_model
+    python ai/export_model.py --weights models/best.pt --imgsz 640 # your trained model
 """
 
 import argparse
@@ -13,24 +14,31 @@ from pathlib import Path
 from ultralytics import YOLO
 
 p = argparse.ArgumentParser()
+p.add_argument(
+    "--weights", default="yolo26n.pt", help="model name (auto-downloads) or path to .pt"
+)
 p.add_argument("--imgsz", type=int, default=640)
-p.add_argument("--weights", default="models/yolo26n.pt")
 args = p.parse_args()
 
 MODELS_DIR = Path("models")
 MODELS_DIR.mkdir(exist_ok=True)
 
-weights = args.weights if Path(args.weights).exists() else "yolo26n.pt"
-model = YOLO(weights)
+# Prefer a copy already in models/, else use as given (official names auto-download)
+w = Path(args.weights)
+if not w.exists() and (MODELS_DIR / w.name).exists():
+    w = MODELS_DIR / w.name
+
+model = YOLO(str(w))
 out = Path(model.export(format="openvino", imgsz=args.imgsz))
 
-name = Path(weights).stem
-target = MODELS_DIR / f"{name}_{args.imgsz}_openvino_model"
+target = MODELS_DIR / f"{w.stem}_{args.imgsz}_openvino_model"
 if target.exists():
     shutil.rmtree(target)
 shutil.move(str(out), str(target))
 
-if Path("yolo26n.pt").exists():
-    shutil.move("yolo26n.pt", str(MODELS_DIR / "yolo26n.pt"))
+# Keep downloaded .pt files inside models/
+downloaded = Path(w.name)
+if downloaded.exists() and downloaded.parent == Path("."):
+    shutil.move(str(downloaded), str(MODELS_DIR / downloaded.name))
 
 print(f"\nDone. OpenVINO model saved to: {target}")
