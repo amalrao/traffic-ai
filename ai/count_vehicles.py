@@ -24,7 +24,7 @@ import argparse
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
@@ -143,6 +143,13 @@ def parse_args():
         help="counting line position, 0-1 of frame height",
     )
     p.add_argument("--skip", type=int, default=1, help="process every Nth frame")
+    p.add_argument(
+        "--roi-top",
+        type=float,
+        default=0.0,
+        help="only run the model below this fraction of frame height (0.5 = bottom "
+        "half): less work, faster; keep the counting line well inside it",
+    )
     p.add_argument(
         "--width", type=int, default=960, help="resize frames to this width (0 = keep)"
     )
@@ -307,6 +314,7 @@ def main():
     groups = Groups()  # bike + rider track IDs -> one vehicle
     rider_ids = set()  # person tracks that were ever seen on a bike
     counted = set()  # group roots already counted
+    votes = defaultdict(Counter)  # group root -> label votes over its lifetime
     det_classes = list(VEHICLE_CLASSES) + ([] if args.no_riders else [PERSON])
     counts = defaultdict(int)
     fps = 0.0
@@ -332,8 +340,9 @@ def main():
         line_y = int(h * args.line)
 
         t0 = time.perf_counter()
+        y0 = int(h * args.roi_top)
         result = model.track(
-            frame,
+            frame[y0:] if y0 else frame,
             persist=True,
             tracker=args.tracker,
             imgsz=args.imgsz,
@@ -352,10 +361,14 @@ def main():
 
         if result.boxes.id is not None:
             boxes = result.boxes.xyxy.int().cpu().tolist()
+            if y0:  # back to full-frame coordinates
+                boxes = [[x1, y1 + y0, x2, y2 + y0] for x1, y1, x2, y2 in boxes]
             ids = result.boxes.id.int().cpu().tolist()
             clss = result.boxes.cls.int().cpu().tolist()
             confs = result.boxes.conf.cpu().tolist()
             polys = result.masks.xy if result.masks is not None else [None] * len(ids)
+            if y0 and result.masks is not None:
+                polys = [p + np.array([0, y0], dtype=p.dtype) for p in polys]
 
             # Per-class confidence: a track is shown/counted once its best score
             # reaches its class threshold (bikes have a lower bar than cars).
@@ -431,6 +444,10 @@ def main():
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
                 gid = groups.find(tid)
+                # the model's class flickers (e.g. LCV/Bus/Truck on one tempo):
+                # label = the class seen most often over the track's life
+                votes[gid][name] += 1
+                name = votes[gid].most_common(1)[0][0]
                 prev = last_y.get(gid)
                 if prev is not None and gid not in counted:
                     if (prev < line_y <= cy) or (prev > line_y >= cy):
@@ -454,6 +471,8 @@ def main():
                 )
 
         cv2.line(frame, (0, line_y), (w, line_y), (0, 255, 0), 2)
+        if y0:
+            cv2.line(frame, (0, y0), (w, y0), (120, 120, 120), 1)  # ROI edge
         draw_panel(frame, counts, LABELS, len(counted), fps, frame_idx, n_frames)
 
         if args.save:
