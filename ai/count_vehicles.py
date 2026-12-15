@@ -9,6 +9,8 @@ Works with both detection and segmentation models:
 
     # better bike detection (small two-wheelers need a bigger input size)
     python ai/count_vehicles.py --source videos/traffic.mp4 --model models/yolo26n_960_openvino_model --imgsz 960
+    # Indian-traffic model (UVH-26, see README Step 2): best bike/auto detection
+    python ai/count_vehicles.py --source videos/traffic.mp4 --model models/UVH-26-MV-YOLOv11-S_544x960_int8_openvino_model --imgsz 544 960 --line 0.8
     # best quality (catches far more bikes/cars; ~3 FPS on a laptop CPU, so save to a file)
     python ai/count_vehicles.py --source videos/traffic.mp4 --model models/yolo26s-seg_544x960_int8_openvino_model --imgsz 544 960 --line 0.8 --save videos/out_best.mp4
     # play at real-time speed (drops frames the CPU can't keep up with)
@@ -29,16 +31,46 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-# COCO class ids -> our labels (pretrained model). Step 2 fine-tune will replace this.
-VEHICLE_CLASSES = {1: "bike", 2: "car", 3: "bike", 5: "bus", 7: "truck"}
-BIKE_CLASSES = {1, 3}
-LABELS = list(dict.fromkeys(VEHICLE_CLASSES.values()))  # unique, ordered
-PERSON = 0  # riders: the model often sees the rider but misses the two-wheeler
+# Model class name -> our label. Covers COCO (pretrained) and Indian-traffic
+# models such as UVH-26 (IISc); names are matched case-insensitively.
+NAME_TO_LABEL = {
+    # two-wheelers
+    "motorcycle": "bike", "bicycle": "bike", "bike": "bike",
+    "two-wheeler": "bike", "two wheeler": "bike", "motorbike": "bike", "scooter": "bike",
+    # three-wheelers
+    "three-wheeler": "auto", "three wheeler": "auto", "auto": "auto",
+    "autorickshaw": "auto", "auto-rickshaw": "auto", "auto rickshaw": "auto",
+    # cars
+    "car": "car", "hatchback": "car", "sedan": "car", "suv": "car", "muv": "car", "van": "car",
+    # buses
+    "bus": "bus", "mini-bus": "bus", "minibus": "bus", "tempo-traveller": "bus",
+    # trucks / goods
+    "truck": "truck", "lcv": "truck",
+}
+LABEL_ORDER = ["bike", "auto", "car", "bus", "truck"]
+
+
+def class_map(model_names):
+    """Map this model's class ids to our labels; also find bikes and persons."""
+    vehicle, person = {}, None
+    for cid, n in model_names.items():
+        key = n.strip().lower()
+        if key in NAME_TO_LABEL:
+            vehicle[cid] = NAME_TO_LABEL[key]
+        elif key == "person":
+            person = cid
+    if not vehicle:
+        raise SystemExit(f"No known vehicle classes in model: {model_names}")
+    bikes = {c for c, lab in vehicle.items() if lab == "bike"}
+    labels = [lab for lab in LABEL_ORDER if lab in vehicle.values()]
+    return vehicle, bikes, labels, person
+
 TRACKER_CFG = str(Path(__file__).with_name("bytetrack_traffic.yaml"))
 
 CLASS_COLORS = {
     "car": (255, 170, 0),
     "bike": (0, 200, 255),
+    "auto": (0, 230, 120),
     "bus": (0, 120, 255),
     "truck": (180, 80, 255),
 }
@@ -222,9 +254,9 @@ class FrameReader:
         self.thread.join(timeout=2)  # let it finish before cap.release()
 
 
-def draw_panel(frame, counts, total, fps, frame_idx, n_frames):
+def draw_panel(frame, counts, labels, total, fps, frame_idx, n_frames):
     lines = [f"Vehicles: {total}", f"FPS: {fps:.1f}"] + [
-        f"{k}: {counts[k]}" for k in LABELS
+        f"{k}: {counts[k]}" for k in labels
     ]
     if n_frames > 0:
         lines.append(f"Frame: {frame_idx}/{n_frames}")
@@ -250,6 +282,10 @@ def main():
     args = parse_args()
     args.imgsz = args.imgsz[0] if len(args.imgsz) == 1 else args.imgsz[:2]
     model = YOLO(args.model, task="segment" if "seg" in args.model else "detect")
+    VEHICLE_CLASSES, BIKE_CLASSES, LABELS, PERSON = class_map(model.names)
+    if PERSON is None:  # Indian-traffic models label the whole two-wheeler incl. rider
+        args.no_riders = True
+    bike_id = min(BIKE_CLASSES) if BIKE_CLASSES else None
 
     src = int(args.source) if args.source.isdigit() else args.source
     cap = cv2.VideoCapture(src)
@@ -357,7 +393,7 @@ def main():
                     boxes[j_best] = [min(x1, a1), min(y1, b1), max(x2, a2), max(y2, b2)]
                     drop.add(i)
                 elif ids[i] in rider_ids:
-                    clss[i] = 3  # rider without its bike this frame -> bike
+                    clss[i] = bike_id  # rider without its bike this frame -> bike
                 else:
                     drop.add(i)  # pedestrian
             keep = [i for i in keep if i not in drop]
@@ -418,7 +454,7 @@ def main():
                 )
 
         cv2.line(frame, (0, line_y), (w, line_y), (0, 255, 0), 2)
-        draw_panel(frame, counts, len(counted), fps, frame_idx, n_frames)
+        draw_panel(frame, counts, LABELS, len(counted), fps, frame_idx, n_frames)
 
         if args.save:
             if writer is None:
