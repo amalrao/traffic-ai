@@ -5,6 +5,9 @@ Usage (from project root):
     python ai/export_model.py --imgsz 640                          # detection  -> models/yolo26n_640_openvino_model
     python ai/export_model.py --weights yolo26n-seg.pt --imgsz 640 # segmentation -> models/yolo26n-seg_640_openvino_model
     python ai/export_model.py --weights models/best.pt --imgsz 640 # your trained model
+    # wide video (16:9): export a rectangular model, ~40% less work than 960x960
+    python ai/export_model.py --weights yolo26s-seg.pt --imgsz 544 960   # -> yolo26s-seg_544x960_openvino_model
+    python ai/export_model.py --weights yolo26s-seg.pt --imgsz 544 960 --int8   # quantized, faster on CPU
 """
 
 import argparse
@@ -17,7 +20,10 @@ p = argparse.ArgumentParser()
 p.add_argument(
     "--weights", default="yolo26n.pt", help="model name (auto-downloads) or path to .pt"
 )
-p.add_argument("--imgsz", type=int, default=640)
+p.add_argument(
+    "--imgsz", type=int, nargs="+", default=[640], help="size, or height width"
+)
+p.add_argument("--int8", action="store_true", help="INT8 quantization (faster on CPU)")
 args = p.parse_args()
 
 MODELS_DIR = Path("models")
@@ -29,9 +35,11 @@ if not w.exists() and (MODELS_DIR / w.name).exists():
     w = MODELS_DIR / w.name
 
 model = YOLO(str(w))
-out = Path(model.export(format="openvino", imgsz=args.imgsz))
+imgsz = args.imgsz[0] if len(args.imgsz) == 1 else args.imgsz[:2]
+out = Path(model.export(format="openvino", imgsz=imgsz, int8=args.int8))
 
-target = MODELS_DIR / f"{w.stem}_{args.imgsz}_openvino_model"
+size_tag = "x".join(map(str, args.imgsz[:2]))
+target = MODELS_DIR / f"{w.stem}_{size_tag}{'_int8' if args.int8 else ''}_openvino_model"
 if target.exists():
     shutil.rmtree(target)
 shutil.move(str(out), str(target))

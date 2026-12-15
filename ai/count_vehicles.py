@@ -9,6 +9,8 @@ Works with both detection and segmentation models:
 
     # better bike detection (small two-wheelers need a bigger input size)
     python ai/count_vehicles.py --source videos/traffic.mp4 --model models/yolo26n_960_openvino_model --imgsz 960
+    # best quality (catches far more bikes/cars; ~3 FPS on a laptop CPU, so save to a file)
+    python ai/count_vehicles.py --source videos/traffic.mp4 --model models/yolo26s-seg_544x960_int8_openvino_model --imgsz 544 960 --line 0.8 --save videos/out_best.mp4
     # play at real-time speed (drops frames the CPU can't keep up with)
     python ai/count_vehicles.py --source videos/traffic.mp4 --realtime
 
@@ -31,6 +33,7 @@ from ultralytics import YOLO
 VEHICLE_CLASSES = {1: "bike", 2: "car", 3: "bike", 5: "bus", 7: "truck"}
 BIKE_CLASSES = {1, 3}
 LABELS = list(dict.fromkeys(VEHICLE_CLASSES.values()))  # unique, ordered
+PERSON = 0  # riders: the model often sees the rider but misses the two-wheeler
 TRACKER_CFG = str(Path(__file__).with_name("bytetrack_traffic.yaml"))
 
 CLASS_COLORS = {
@@ -68,7 +71,13 @@ def parse_args():
         "--source", required=True, help="video path, stream URL, or 0 for webcam"
     )
     p.add_argument("--model", default="models/yolo26n_640_openvino_model")
-    p.add_argument("--imgsz", type=int, default=640)
+    p.add_argument(
+        "--imgsz",
+        type=int,
+        nargs="+",
+        default=[640],
+        help="model input size, or height width for rectangular models (544 960)",
+    )
     p.add_argument(
         "--conf", type=float, default=0.25, help="min confidence for car/bus/truck"
     )
@@ -77,6 +86,17 @@ def parse_args():
         type=float,
         default=0.12,
         help="min confidence for bikes (lower: two-wheelers score low)",
+    )
+    p.add_argument(
+        "--rider-conf",
+        type=float,
+        default=0.25,
+        help="min confidence for a person to be used as a bike rider",
+    )
+    p.add_argument(
+        "--no-riders",
+        action="store_true",
+        help="don't use detected riders to recover missed bikes",
     )
     p.add_argument("--tracker", default=TRACKER_CFG, help="tracker yaml")
     p.add_argument(
@@ -106,6 +126,40 @@ def parse_args():
     p.add_argument("--save", default="", help="optional output video path")
     p.add_argument("--no-show", action="store_true", help="don't open a window")
     return p.parse_args()
+
+
+class Groups:
+    """Union-find over track IDs: a bike and its rider(s) become one vehicle."""
+
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, t):
+        self.parent.setdefault(t, t)
+        while self.parent[t] != t:
+            self.parent[t] = self.parent[self.parent[t]]
+            t = self.parent[t]
+        return t
+
+    def union(self, a, b, counted):
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        root, child = min(ra, rb), max(ra, rb)  # keep the older (smaller) ID
+        self.parent[child] = root
+        if child in counted:  # already counted -> the merged vehicle is too
+            counted.discard(child)
+            counted.add(root)
+
+
+def overlap(a, b):
+    """Intersection over the smaller box's area."""
+    iw = min(a[2], b[2]) - max(a[0], b[0])
+    ih = min(a[3], b[3]) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return iw * ih / max(small, 1)
 
 
 def pick_color(name, tid, color_by):
@@ -194,6 +248,7 @@ def draw_panel(frame, counts, total, fps, frame_idx, n_frames):
 
 def main():
     args = parse_args()
+    args.imgsz = args.imgsz[0] if len(args.imgsz) == 1 else args.imgsz[:2]
     model = YOLO(args.model, task="segment" if "seg" in args.model else "detect")
 
     src = int(args.source) if args.source.isdigit() else args.source
@@ -213,7 +268,10 @@ def main():
 
     last_y = {}
     best_conf = {}  # track id -> highest confidence seen
-    counted = set()
+    groups = Groups()  # bike + rider track IDs -> one vehicle
+    rider_ids = set()  # person tracks that were ever seen on a bike
+    counted = set()  # group roots already counted
+    det_classes = list(VEHICLE_CLASSES) + ([] if args.no_riders else [PERSON])
     counts = defaultdict(int)
     fps = 0.0
     infer_times = []
@@ -244,7 +302,7 @@ def main():
             tracker=args.tracker,
             imgsz=args.imgsz,
             conf=min(args.conf, args.bike_conf),
-            classes=list(VEHICLE_CLASSES),
+            classes=det_classes,
             verbose=False,
         )[0]
         now = time.perf_counter()
@@ -268,9 +326,51 @@ def main():
             keep = []
             for i, (tid, cls, c) in enumerate(zip(ids, clss, confs)):
                 best_conf[tid] = max(best_conf.get(tid, 0.0), c)
-                need = args.bike_conf if cls in BIKE_CLASSES else args.conf
+                if cls == PERSON:
+                    need = args.rider_conf
+                elif cls in BIKE_CLASSES:
+                    need = args.bike_conf
+                else:
+                    need = args.conf
                 if best_conf[tid] >= need:
                     keep.append(i)
+
+            # Riders: link each person to the bike under them. A person on a
+            # bike in this frame is hidden (the bike box is drawn); a person
+            # that was on a bike earlier stands in for the bike when the
+            # model misses it. Plain pedestrians are ignored.
+            bike_idx = [i for i in keep if clss[i] in BIKE_CLASSES]
+            drop = set()
+            for i in keep:
+                if clss[i] != PERSON:
+                    continue
+                best, j_best = 0.3, None
+                for j in bike_idx:
+                    o = overlap(boxes[i], boxes[j])
+                    if o > best:
+                        best, j_best = o, j
+                if j_best is not None:
+                    groups.union(ids[i], ids[j_best], counted)
+                    rider_ids.add(ids[i])
+                    x1, y1, x2, y2 = boxes[j_best]
+                    a1, b1, a2, b2 = boxes[i]
+                    boxes[j_best] = [min(x1, a1), min(y1, b1), max(x2, a2), max(y2, b2)]
+                    drop.add(i)
+                elif ids[i] in rider_ids:
+                    clss[i] = 3  # rider without its bike this frame -> bike
+                else:
+                    drop.add(i)  # pedestrian
+            keep = [i for i in keep if i not in drop]
+            # two riders (pillion) on a bike whose box we lost: show it once
+            seen_groups = set()
+            dedup = []
+            for i in keep:
+                g = groups.find(ids[i])
+                if g in seen_groups:
+                    continue
+                seen_groups.add(g)
+                dedup.append(i)
+            keep = dedup
             boxes = [boxes[i] for i in keep]
             ids = [ids[i] for i in keep]
             clss = [clss[i] for i in keep]
@@ -294,12 +394,14 @@ def main():
                 name = VEHICLE_CLASSES.get(cls, "other")
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
-                prev = last_y.get(tid)
-                if prev is not None and tid not in counted:
+                gid = groups.find(tid)
+                prev = last_y.get(gid)
+                if prev is not None and gid not in counted:
                     if (prev < line_y <= cy) or (prev > line_y >= cy):
-                        counted.add(tid)
+                        counted.add(gid)
                         counts[name] += 1
-                last_y[tid] = cy
+                last_y[gid] = cy
+                tid = gid  # show the vehicle's (group) ID
 
                 color = pick_color(name, tid, args.color_by)
                 thickness = 1 if result.masks is not None else 2
