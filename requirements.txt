@@ -8,3 +8,4 @@ openvino>=2024.0.0
 opencv-python>=4.8.0
 lap>=0.5.12
 numpy
+huggingface_hub   # ai/train/prepare_uvh26.py (UVH-26 dataset download)
